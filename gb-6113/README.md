@@ -8,6 +8,7 @@
 2. 维护剧本
 3. 确认回放
 4. 交班风险
+5. 剧本更正
 
 顺序落盘离散时间模型、同步确认门槛和目标副本缺失核算。
 
@@ -16,6 +17,16 @@
 21:00 打开 snow-grooming-window-1124.json 对应的北坡维护卷。21:05 检查两条副本的中断区间。21:08 标记 SN-109 必须同步。21:10 设置 25 毫秒降级等待。21:15 回放 105 毫秒故障点。21:17 核对北坡恢复缺失 SN-108 与 SN-110。21:20 改从山脚对照并导出交班证据。
 
 本机按到达顺序串行落盘。备机收到本机已落盘的记录后，也按该顺序消耗自己的持续服务时间，中断期间暂停。第 N 快备机落盘时点是严格同步答复点。可降级记录到达本机落盘后超时可本地答复。故障前已答复且目标未落盘才计入该目标的确认损失。模拟将落盘和答复时点等于故障时刻的事件计入已发生。
+
+### 维护窗记错后的更正与交班
+
+值班员发现维护窗记错时，在「剧本更正」登记一份新剧本，系统按下列规则处理：
+
+- **回放用入队时的版本**：每个批次入队即冻结当时的剧本（`snapshot_payload` 与 `snapshot_seq`），更正期间照常接单，已排队批次不受登记影响、仍按冻结版本回放。
+- **先暂停再重算**：更正登记后，凡故障点之前维护窗发生变化的已完成批次，交班状态先置为「暂停交班」，并排队用更正后的最新版本重算；故障点之后的维护窗变化不触发重算。
+- **撤回与留档**：重算结果与原批次逐项比对，只要某条写入的**答复路径**或**可恢复凭条（恢复时缺失）**变化，即「撤回交班」，原批次结果、重算结果与原签字都各自留档；两者均未变化则「重算放行」，恢复交班。
+- **登记顺序为准**：每份更正有单调递增的登记序号（并发登记由咨询锁/唯一约束串行化）。两份更正同时提交时以登记顺序为准；旧版本的核验即使晚完成，只要已有登记更晚的更正，该核验直接标记「旧版跳过」，不能放行，最终结论只由最新版本给出。
+- **运行结果标明能否交班及原因**：批次带 `handoff`（cleared/paused/renewed/withdrawn）与 `handoff_reason`，暂停或撤回的批次复核员不能签署放行。
 
 这是应用策略和有序复制的时间演练。恢复来源由剧本给定，未启动真实备机，也不执行选主或引擎级同步模式切换。
 
@@ -37,11 +48,11 @@ docker compose up -d --build --wait
 
 | 登录名 | 角色 | 可执行操作 |
 |---|---|---|
-| operator | 资料操作员 | 登记业务资料、设置「可降级写入的等待时限（毫秒）」、提交、查看和下载结果 |
-| reviewer | 业务复核员 | 查看执行证据、签署单次复核、下载交接单 |
-| viewer | 只读观察员 | 查看资料、执行结果及审计，下载证据 |
+| operator | 资料操作员 | 登记业务资料、登记维护窗更正、设置「可降级写入的等待时限（毫秒）」、提交、查看和下载结果 |
+| reviewer | 业务复核员 | 查看执行证据与重算留档、签署单次复核（暂停/撤回批次不可签署）、下载交接单 |
+| viewer | 只读观察员 | 查看资料、执行结果、更正版本及审计，下载证据 |
 
-选用「snow-grooming-window-1124.json」对应的演示资料，保存一份复演资料，再以默认参数 25 提交。worker 保存结果摘要、业务明细和 SHA-256。复核员登录后在「交班风险」签署。
+选用「snow-grooming-window-1124.json」对应的演示资料，保存一份复演资料，再以默认参数 25 提交。worker 保存结果摘要、业务明细和 SHA-256。复核员登录后在「交班风险」签署。维护窗记错时，操作员在「剧本更正」带入最新版本、只改维护窗后登记，受影响批次自动暂停并由 worker 用最新版重算，结论（重算放行/撤回交班）与原因直接显示在批次和证据页。
 
 ## 开发说明
 
@@ -52,14 +63,14 @@ docker compose up -d --build --wait
 | 数据库 | PostgreSQL 16 |
 | 后台执行 | Redis 通知、数据库持久任务队列和行锁、Python worker |
 
-从 `backend/src/domain/scenario.py` 修改业务入口和演示口径，运行 `docker compose up -d --build --wait` 查看变更。数据库表结构在 `backend/src/models` 和 `backend/migrations`，输入模型在 `backend/src/schemas`。业务页和请求接口在 `frontend/src/pages`、`frontend/src/api`。资料、执行、复核三个工作流实体各有独立表和 API；场景输入及结果保留在所属资料和批次中。
+从 `backend/src/domain/scenario.py` 修改业务入口和演示口径，运行 `docker compose up -d --build --wait` 查看变更。数据库表结构在 `backend/src/models` 和 `backend/migrations`，输入模型在 `backend/src/schemas`。业务页和请求接口在 `frontend/src/pages`、`frontend/src/api`。资料、执行、复核、更正四个工作流实体各有独立表和 API；`runs` 表额外保存入队冻结版本与交班状态，`corrections` 保存更正版本链，`recomputes` 保存每版重算留档。场景输入及结果保留在所属资料和批次中。
 
-角色枚举在 `backend/src/constants/roles.py`、`frontend/src/constants/roles.js`，用于服务端访问控制、账号初始化、前端导航与签署。批次状态在 `backend/src/constants/job_state.py`、`frontend/src/constants/states.js`，用于队列、状态 API、状态标记与轮询。登记、提交、完成和签署事件写入审计表。
+角色枚举在 `backend/src/constants/roles.py`、`frontend/src/constants/roles.js`，用于服务端访问控制、账号初始化、前端导航与签署。批次状态在 `backend/src/constants/job_state.py`、交班状态在 `backend/src/constants/handoff_state.py`、前端文案在 `frontend/src/constants/states.js`，用于队列、状态 API、状态标记与轮询。更正重算由同一 worker 串行消费（回放队列优先），登记、提交、完成、更正、重算、跳过和签署事件写入审计表。
 
 `COMPOSE_PROJECT_NAME` 设置栈名，`FRONTEND_PORT`、`BACKEND_PORT`、`DB_PORT` 设置端口。通过 `DB_PASSWORD`、`JWT_SECRET`、`DEMO_PASSWORD` 配置本地凭据。设置 `SEED_DEMO=false` 可关闭演示数据载入，此时数据库初始没有演示账号。数据库密码调整后，已有数据卷需在数据库内同步修改用户密码。
 
 ## 验收范围
 
-对两条副本和指定故障时点做时序模拟。Compose 的 PostgreSQL 用于持久化演练数据。 当前界面用 JSON 编辑业务资料，以 JSON 下载证据。过程和截图保存在批次的 [验收记录](../../test-artifacts/gb-6113/TESTING.md)。
+对两条副本和指定故障时点做时序模拟，并覆盖维护窗更正后的冻结版本回放、暂停/重算放行/撤回交班、登记顺序与旧版跳过规则。Compose 的 PostgreSQL 用于持久化演练数据。 当前界面用 JSON 编辑业务资料，以 JSON 下载证据（导出含交班状态、原因与全部重算留档）。过程和截图保存在批次的 [验收记录](../../test-artifacts/gb-6113/TESTING.md)。
 
 [MIT License](LICENSE)

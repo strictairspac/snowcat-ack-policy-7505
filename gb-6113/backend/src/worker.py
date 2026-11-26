@@ -7,6 +7,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from src.config.resources import cache, engine
 from src.services.execution import JobFailure, fail, service_one
+from src.services.handoff import RecomputeFailure, fail_recompute, service_one_recompute
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("worker")
@@ -24,11 +25,16 @@ def work():
         try:
             cache.set("workbench:heartbeat", time.time(), ex=90)
             try:
-                if service_one():
+                # 回放队列与更正重算队列都按登记顺序串行处理
+                if service_one() or service_one_recompute():
                     continue
             except JobFailure as exc:
                 logger.exception("Execution %s failed", exc.run_id)
                 fail(exc)
+                continue
+            except RecomputeFailure as exc:
+                logger.exception("Recompute %s failed", exc.job_id)
+                fail_recompute(exc)
                 continue
             cache.blpop("workbench:wake", timeout=1)
         except (RedisError, SQLAlchemyError):

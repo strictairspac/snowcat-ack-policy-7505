@@ -6,8 +6,8 @@ from sqlalchemy import select, update
 from src.config.resources import engine
 from src.constants.job_state import JobState
 from src.domain import scenario
-from src.models.cases import cases
 from src.models.runs import runs
+from src.services import handoff
 from src.services.audit import record
 from src.utils.serial import content_digest
 
@@ -23,7 +23,8 @@ def service_one():
         task = db.execute(statement).mappings().first()
         if task is None:
             return False
-        payload = db.scalar(select(cases.c.payload).where(cases.c.id == task["case_id"]))
+        # 回放始终使用入队时冻结的剧本版本
+        payload = task["snapshot_payload"]
         try:
             result = scenario.run(payload, task["parameter"], db)
             output = {"status": JobState.DONE, "result": result, "digest": content_digest(result)}
@@ -31,6 +32,9 @@ def service_one():
             # Let the failed database transaction roll back before persisting the error.
             raise JobFailure(task["id"], exc) from exc
         finish(db, task["id"], output)
+        # 完成后再判定更正影响：入队后登记的更正可能已改变故障前维护窗
+        finished = db.execute(select(runs).where(runs.c.id == task["id"])).mappings().one()
+        handoff.settle_finished_run(db, finished)
         return True
 
 

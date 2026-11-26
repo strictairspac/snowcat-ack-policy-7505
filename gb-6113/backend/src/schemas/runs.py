@@ -1,4 +1,5 @@
 from pydantic import BaseModel, Field
+from src.constants.handoff_state import HandoffState
 from src.constants.job_state import JobState
 
 
@@ -18,3 +19,6 @@ class RunEntry(BaseModel):
     result: dict | None
     failure: str | None
     digest: str | None
+    snapshot_seq: int | None
+    handoff: HandoffState
+    handoff_reason: str | None
